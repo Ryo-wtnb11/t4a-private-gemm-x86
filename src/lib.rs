@@ -466,7 +466,10 @@ fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	if let Some(fork) = fork.filter(|_| n_threads > 1 && pages != 0 && numa_placement_enabled()) {
 		linux_numa_place(storage, pages, fork);
-		return;
+		// Where the nodes cannot be read nothing is placed, and there may be no buffer yet.
+		if storage.capacity() >= pages {
+			return;
+		}
 	}
 	storage.ensure_pages(pages);
 }
@@ -6787,6 +6790,18 @@ mod tests_numa_placement {
 			linux_numa_place(&mut mem, pages, &all);
 			// SAFETY: every byte of the buffer was written above.
 			assert_eq!((mem.ptr, unsafe { mem.ptr.read() }), (ptr, 7));
+		});
+	}
+
+	/// Where `getcpu` is refused no node is known, and a product gets an ordinary buffer. On a host
+	/// with one node no placement is tried.
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
+	#[test]
+	fn refused_getcpu_leaves_a_usable_buffer() {
+		with_refused(libc::SYS_getcpu, || {
+			let mut mem = AlignedMem::new();
+			place_packing_for_fork(&mut mem, 3, Some(&Pinned::on_all_cpus()), 2);
+			assert!(mem.capacity() >= 3);
 		});
 	}
 
