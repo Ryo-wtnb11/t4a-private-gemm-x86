@@ -482,9 +482,11 @@ fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&
 /// first and migrating afterwards is not an alternative: `move_pages` and `mbind` with
 /// `MPOL_MF_MOVE` can take milliseconds even when no page has to move.
 ///
-/// Placement is best effort. Where `mbind` is refused, first touch alone decides. A stripe that no
-/// member touches, because an unpinned member changed its node, gets its pages from the members
-/// that pack it, inside the bound nodes.
+/// Placement is best effort. Where `mbind` is refused, first touch alone decides, and the next
+/// product asks again on the same mapping: that costs one system call and moves nothing. Once it
+/// succeeds, automatic NUMA balancing leaves the pages where they are. A stripe that no member
+/// touches, because an unpinned member changed its node, gets its pages from the members that pack
+/// it.
 #[cfg(all(target_os = "linux", feature = "rayon"))]
 fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 	use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
@@ -515,14 +517,17 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 	}
 	let nodes = &nodes_buf[..n_nodes];
 	let max_node = nodes[n_nodes - 1] as usize;
-	if storage.capacity() >= pages && storage.mask == mask {
+	let fresh = storage.capacity() < pages || storage.mask != mask;
+	if !fresh && storage.bound {
 		return;
 	}
-	storage.map_numa_aligned(pages.max(storage.capacity()));
-	storage.mask = mask;
-	// SAFETY: the range is the live page-aligned mapping, no page of which is resident; `mask` has
-	// 1024 node bits and `mbind_maxnode(max_node)` accounts for the syscall's maxnode convention.
-	unsafe {
+	if fresh {
+		storage.map_numa_aligned(pages.max(storage.capacity()));
+		storage.mask = mask;
+	}
+	// SAFETY: the range is the live page-aligned mapping; `mask` has 1024 node bits and
+	// `mbind_maxnode(max_node)` accounts for the syscall's maxnode convention.
+	let rc = unsafe {
 		libc::syscall(
 			libc::SYS_mbind,
 			storage.ptr as *mut libc::c_void,
@@ -531,10 +536,11 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 			mask.as_ptr(),
 			mbind_maxnode(max_node) as libc::c_ulong,
 			0 as libc::c_ulong,
-		);
-	}
+		)
+	};
+	storage.bound = rc == 0;
 	// On one node every member's first touch is on that node already.
-	if n_nodes == 1 {
+	if !fresh || n_nodes == 1 {
 		return;
 	}
 	let (ptr_addr, bytes) = (storage.ptr as usize, storage.bytes);
@@ -2852,8 +2858,9 @@ pub unsafe fn gemm_with_scratch(
 ///   of nodes maps, binds and touches a new buffer. Nothing repairs a later external `move_pages`
 ///   (#13).
 /// * Placement is best effort: if `getcpu` cannot report every participant's node nothing is
-///   placed, if `mbind` is refused first touch alone decides, and a stripe whose participant left
-///   its node gets its pages from the participants that pack it.
+///   placed; if `mbind` is refused first touch alone decides, and later products ask again without
+///   a new buffer; a stripe whose participant left its node gets its pages from the participants
+///   that pack it.
 /// * Off Linux, on a single-node host, and for width <= 1 no placement runs, and a fresh buffer
 ///   keeps its page-sized allocation as before. A plain call using `MEM` discards any previous NUMA
 ///   mapping rather than reusing a bound buffer. `PRIVATE_GEMM_X86_NUMA=0` at the first call
@@ -3656,8 +3663,10 @@ struct AlignedMem {
 	bytes: usize,
 	#[cfg(target_os = "linux")]
 	mapping: Option<(*mut libc::c_void, usize)>,
-	/// The nodes the mapping is placed on.
+	/// The nodes the mapping was made for.
 	mask: [u64; NUMA_MASK_WORDS],
+	/// Whether the mapping is bound to them.
+	bound: bool,
 }
 
 impl AlignedMem {
@@ -3668,6 +3677,7 @@ impl AlignedMem {
 			#[cfg(target_os = "linux")]
 			mapping: None,
 			mask: [0; NUMA_MASK_WORDS],
+			bound: false,
 		}
 	}
 
@@ -3694,7 +3704,7 @@ impl AlignedMem {
 		let layout = core::alloc::Layout::from_size_align(need, NUMA_STRIPE_BYTES).expect("NUMA packing buffer layout");
 		let bytes = layout.pad_to_align().size();
 		let len = bytes.checked_add(NUMA_STRIPE_BYTES - NUMA_PAGE_BYTES).expect("NUMA packing mapping size");
-		// Use a dedicated mapping so a failed reset cannot leak policy to the allocator.
+		// A mapping of its own, so that the policy never applies to the allocator's memory.
 		let base = unsafe {
 			libc::mmap(
 				core::ptr::null_mut(),
@@ -3718,6 +3728,7 @@ impl AlignedMem {
 		if pages == 0 {
 			return &mut [];
 		}
+		debug_assert!(self.capacity() >= pages);
 		// SAFETY: `ensure_pages`/`map_numa_aligned` allocated at least `pages` pages aligned to
 		// `Page`, and uninitialised bytes are valid `MaybeUninit<Page>`.
 		unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<core::mem::MaybeUninit<Page>>(), pages) }
@@ -6688,64 +6699,121 @@ mod tests_numa_placement {
 		(line.contains(" bind"), homes.count())
 	}
 
-	/// The slab of a fork that spans several nodes is not homed on one of them. The binding is
-	/// asked for again when the set of nodes changes, and only then. On a host with one node there
-	/// is nothing to spread or to change.
+	/// Take the binding of the buffer away, so that a test sees whether it is asked for again.
+	/// `false` where the host itself refuses `mbind`, as many containers do.
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
-	#[test]
-	fn placed_buffer_spans_the_nodes_of_the_fork_and_is_bound_again_only_for_other_nodes() {
-		let pages = 8 * NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES;
-		let mut mem = AlignedMem::new();
-		// A later product on the same nodes, also a smaller one, must leave the policy alone: take
-		// the binding away, and see that it stays away.
-		let is_kept = |mem: &mut AlignedMem, fork: &Pinned| {
-			let ptr = mem.ptr;
-			// SAFETY: the range is a live page-aligned mapping; MPOL_DEFAULT takes no node mask.
-			let rc = unsafe {
-				let (policy, mask) = (libc::MPOL_DEFAULT as libc::c_ulong, core::ptr::null::<libc::c_ulong>());
-				libc::syscall(libc::SYS_mbind, mem.ptr, mem.bytes, policy, mask, 0 as libc::c_ulong, 0 as libc::c_ulong)
-			};
-			assert_eq!(rc, 0);
-			linux_numa_place(mem, pages / 2, fork);
-			linux_numa_place(mem, pages, fork);
-			mem.ptr == ptr && !bound_and_homes(mem).0
-		};
-
-		let all = Pinned::on_all_cpus();
-		linux_numa_place(&mut mem, pages, &all);
-		assert!(mem.capacity() >= pages && mem.ptr as usize % NUMA_STRIPE_BYTES == 0);
-		let nodes = numa_collect_nodes(&mem.mask, &mut [0u32; NUMA_MAX_NODES]);
-		if nodes > 1 {
-			assert_eq!(bound_and_homes(&mem), (true, nodes.min(8)));
+	fn unbind(mem: &AlignedMem) -> bool {
+		let (policy, mask) = (libc::MPOL_DEFAULT as libc::c_ulong, core::ptr::null::<libc::c_ulong>());
+		// SAFETY: the range is a live page-aligned mapping; MPOL_DEFAULT takes no node mask.
+		let rc = unsafe { libc::syscall(libc::SYS_mbind, mem.ptr, mem.bytes, policy, mask, 0 as libc::c_ulong, 0 as libc::c_ulong) };
+		if rc != 0 {
+			println!("skipped: mbind is refused here ({})", std::io::Error::last_os_error());
 		}
-		assert!(is_kept(&mut mem, &all));
-		if nodes == 1 {
-			return;
-		}
+		rc == 0
+	}
 
-		let node_of: Vec<_> = all.0.iter().map(|_| core::sync::atomic::AtomicU32::new(0)).collect();
-		all.run(&|j| node_of[j].store(linux_numa_current_node().unwrap(), core::sync::atomic::Ordering::Relaxed));
-		let node_of: Vec<u32> = node_of.into_iter().map(|n| n.into_inner()).collect();
-		let last = node_of.iter().max().unwrap();
-		let one = Pinned((0..all.width()).filter(|&j| node_of[j] == *last).map(|j| all.0[j]).collect());
-		for (fork, homes) in [(&one, 1), (&all, nodes.min(8))] {
-			linux_numa_place(&mut mem, pages, fork);
-			// Placement leaves the first touch to the members of a one-node fork. The binding sends
-			// the pages to their node whichever thread touches them.
-			for stripe in 0..8 {
-				// SAFETY: the mapping holds at least 8 stripes, and nothing else uses it.
-				unsafe { mem.ptr.add(stripe * NUMA_STRIPE_BYTES).write_volatile(1) };
-			}
-			assert_eq!(bound_and_homes(&mem), (true, homes));
-			assert!(is_kept(&mut mem, fork));
+	/// Write to every stripe, as the members that pack do.
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
+	fn touch(mem: &AlignedMem) {
+		for stripe in 0..mem.bytes / NUMA_STRIPE_BYTES {
+			// SAFETY: the stripe is inside the live mapping, and nothing else uses it.
+			unsafe { mem.ptr.add(stripe * NUMA_STRIPE_BYTES).write_volatile(1) };
 		}
 	}
 
-	/// Run `test` where the system call `number` fails with `EPERM`, as in many containers. The
-	/// filter lasts for the life of the thread, and the threads it starts inherit it.
+	/// The first byte: 1 after [`touch`], 0 in a new mapping.
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
-	fn with_refused(number: libc::c_long, test: fn()) {
+	fn first_byte(mem: &AlignedMem) -> u8 {
+		// SAFETY: the first byte of a live mapping, zero until it is written.
+		unsafe { mem.ptr.read_volatile() }
+	}
+
+	/// The slab of a fork that spans several nodes is not homed on one of them. Another set of
+	/// nodes gets a new buffer over its whole extent, also over a tail that the next product does
+	/// not use; the same nodes keep the buffer and ask for no binding.
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
+	#[test]
+	fn placed_buffer_follows_the_nodes_of_the_fork() {
+		let pages = 8 * NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES;
+		let all = Pinned::on_all_cpus();
+		let node_of: Vec<_> = all.0.iter().map(|_| core::sync::atomic::AtomicU32::new(0)).collect();
+		all.run(&|j| node_of[j].store(linux_numa_current_node().unwrap(), core::sync::atomic::Ordering::Relaxed));
+		let node_of: Vec<u32> = node_of.into_iter().map(|n| n.into_inner()).collect();
+		let last = *node_of.iter().max().unwrap();
+		let nodes = node_of.iter().collect::<std::collections::HashSet<_>>().len();
+		if nodes == 1 {
+			println!("skipped: the CPUs of this process are on one node");
+			return;
+		}
+		let one = Pinned((0..all.width()).filter(|&j| node_of[j] == last).map(|j| all.0[j]).collect());
+
+		let mut mem = AlignedMem::new();
+		linux_numa_place(&mut mem, pages, &all);
+		assert_eq!(bound_and_homes(&mem).1, nodes.min(8));
+		if !unbind(&mem) {
+			return;
+		}
+		for (fork, homes) in [(&one, 1), (&all, nodes.min(8))] {
+			touch(&mem);
+			// The first product on the other nodes is small, the second uses the old tail again.
+			linux_numa_place(&mut mem, 1, fork);
+			assert_eq!(first_byte(&mem), 0);
+			linux_numa_place(&mut mem, pages, fork);
+			// The fork on one node leaves the touch to its members. The binding sends the pages to
+			// their node whichever thread touches them.
+			if homes == 1 {
+				touch(&mem);
+			}
+			assert_eq!(bound_and_homes(&mem), (true, homes));
+
+			touch(&mem);
+			assert!(unbind(&mem));
+			linux_numa_place(&mut mem, pages / 2, fork);
+			linux_numa_place(&mut mem, pages, fork);
+			assert_eq!((first_byte(&mem), bound_and_homes(&mem).0), (1, false));
+		}
+	}
+
+	/// The whole rounded capacity is bound at once, so growth inside it asks for nothing. Growth
+	/// past it, or another set of nodes, gets a new buffer that is bound.
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
+	#[test]
+	fn placed_buffer_is_bound_again_only_when_it_is_new() {
+		let (all, stripe) = (Pinned::on_all_cpus(), NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES);
+		let mut mem = AlignedMem::new();
+		linux_numa_place(&mut mem, 3, &all);
+		assert_eq!(mem.capacity(), stripe);
+		touch(&mem);
+		if !unbind(&mem) {
+			return;
+		}
+		linux_numa_place(&mut mem, stripe, &all);
+		assert_eq!((first_byte(&mem), bound_and_homes(&mem).0), (1, false));
+
+		linux_numa_place(&mut mem, stripe + 1, &all);
+		assert_eq!((mem.capacity(), first_byte(&mem), bound_and_homes(&mem).0), (2 * stripe, 0, true));
+
+		// Pretend that the buffer was made for other nodes: a host with one node tests that too.
+		touch(&mem);
+		let mask = mem.mask;
+		mem.mask[NUMA_MASK_WORDS - 1] ^= 1 << 63;
+		assert!(unbind(&mem));
+		linux_numa_place(&mut mem, 1, &all);
+		assert_eq!((mem.capacity(), first_byte(&mem), bound_and_homes(&mem).0), (2 * stripe, 0, true));
+		assert_eq!(mem.mask, mask);
+	}
+
+	/// Run `test` on `mem` in a thread where the system call `number` fails with `EPERM`, as in
+	/// many containers. The filter lasts for the life of the thread, and the threads it starts
+	/// inherit it.
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
+	fn with_refused(number: libc::c_long, mem: &mut AlignedMem, test: fn(&mut AlignedMem)) {
+		struct Lent<'a>(&'a mut AlignedMem);
+		// SAFETY: a buffer is not tied to a thread, and the caller waits for the one that has it.
+		unsafe impl Send for Lent<'_> {}
+		let mem = Lent(mem);
 		let run = move || {
+			let mem = mem;
 			let ret = (libc::BPF_RET | libc::BPF_K) as u16;
 			// The first word a filter reads is the number of the system call.
 			// SAFETY: the two functions only fill in a struct.
@@ -6765,44 +6833,55 @@ mod tests_numa_placement {
 				assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, off, off, off), 0);
 				assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const program), 0);
 			}
-			test()
+			test(mem.0)
 		};
-		std::thread::spawn(run).join().unwrap();
+		std::thread::scope(|s| s.spawn(run).join().unwrap());
 	}
 
 	/// Where `mbind` is refused, a product still gets its buffer, spread by first touch alone, and
-	/// later products keep it.
+	/// later products keep it. The first one that may bind it does so, on the same buffer.
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	#[test]
-	fn refused_mbind_leaves_a_usable_buffer() {
-		with_refused(libc::SYS_mbind, || {
-			let (all, pages) = (Pinned::on_all_cpus(), 8 * NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES);
-			let mut mem = AlignedMem::new();
-			linux_numa_place(&mut mem, pages, &all);
+	fn refused_mbind_leaves_a_usable_buffer_and_is_tried_again() {
+		const PAGES: usize = 8 * NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES;
+		let mut mem = AlignedMem::new();
+		with_refused(libc::SYS_mbind, &mut mem, |mem| {
+			let all = Pinned::on_all_cpus();
+			linux_numa_place(mem, PAGES, &all);
 			let nodes = numa_collect_nodes(&mem.mask, &mut [0u32; NUMA_MAX_NODES]);
-			let (bound, homes) = bound_and_homes(&mem);
+			let (bound, homes) = bound_and_homes(mem);
 			assert!(!bound);
 			assert!(nodes == 1 || homes == nodes.min(8));
-			for page in mem.as_pages_mut(pages) {
-				page.write(Page([7; NUMA_PAGE_BYTES]));
+			for page in mem.as_pages_mut(PAGES) {
+				page.write(Page([1; NUMA_PAGE_BYTES]));
 			}
-			let ptr = mem.ptr;
-			linux_numa_place(&mut mem, pages, &all);
-			// SAFETY: every byte of the buffer was written above.
-			assert_eq!((mem.ptr, unsafe { mem.ptr.read() }), (ptr, 7));
+			linux_numa_place(mem, PAGES, &all);
+			assert_eq!((first_byte(mem), bound_and_homes(mem).0), (1, false));
 		});
+		if !unbind(&mem) {
+			return;
+		}
+		let all = Pinned::on_all_cpus();
+		linux_numa_place(&mut mem, PAGES, &all);
+		assert_eq!((first_byte(&mem), bound_and_homes(&mem).0), (1, true));
+		assert!(unbind(&mem));
+		linux_numa_place(&mut mem, PAGES, &all);
+		assert_eq!((first_byte(&mem), bound_and_homes(&mem).0), (1, false));
 	}
 
-	/// Where `getcpu` is refused no node is known, and a product gets an ordinary buffer. On a host
-	/// with one node no placement is tried.
+	/// Where no node is known, because `getcpu` is refused or no participant runs, a product gets
+	/// an ordinary buffer. On a host with one node no placement is tried.
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	#[test]
-	fn refused_getcpu_leaves_a_usable_buffer() {
-		with_refused(libc::SYS_getcpu, || {
-			let mut mem = AlignedMem::new();
-			place_packing_for_fork(&mut mem, 3, Some(&Pinned::on_all_cpus()), 2);
-			assert!(mem.capacity() >= 3);
+	fn unknown_nodes_leave_a_usable_buffer() {
+		let mut mem = AlignedMem::new();
+		with_refused(libc::SYS_getcpu, &mut mem, |mem| {
+			place_packing_for_fork(mem, 3, Some(&Pinned::on_all_cpus()), 2);
 		});
+		assert!(mem.capacity() >= 3);
+		let mut mem = AlignedMem::new();
+		place_packing_for_fork(&mut mem, 3, Some(&Pinned(Vec::new())), 2);
+		assert!(mem.capacity() >= 3);
 	}
 
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
