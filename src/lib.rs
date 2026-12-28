@@ -460,7 +460,8 @@ fn linux_numa_current_node() -> Option<u32> {
 }
 
 /// Ready the calling thread's packing buffer for a product: placed on the NUMA nodes of a fork on a
-/// host with more than one node, else ordinary page-aligned storage.
+/// host with more than one node. Any other product takes the buffer as it is, placed or not, and
+/// gets ordinary page-aligned storage where that is too small.
 fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&dyn Fork>, n_threads: usize) {
 	let _ = (fork, n_threads);
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
@@ -2862,9 +2863,16 @@ pub unsafe fn gemm_with_scratch(
 ///   a new buffer; a stripe whose participant left its node gets its pages from the participants
 ///   that pack it.
 /// * Off Linux, on a single-node host, and for width <= 1 no placement runs, and a fresh buffer
-///   keeps its page-sized allocation as before. A plain call using `MEM` discards any previous NUMA
-///   mapping rather than reusing a bound buffer. `PRIVATE_GEMM_X86_NUMA=0` at the first call
-///   disables placement for same-binary A/B measurements (see [`init`]).
+///   keeps its page-sized allocation as before. A plain call using `MEM` packs into a placed buffer
+///   that is large enough and leaves its placement alone; growth replaces it by an ordinary one,
+///   and the next fork places a new buffer of at least that size. `PRIVATE_GEMM_X86_NUMA=0` at the
+///   first call disables placement for same-binary A/B measurements (see [`init`]).
+/// * A thread keeps its one buffer until it exits, also after a small plain product. The size is the
+///   largest packing need among its products through [`gemm`], [`gemm_with`] and
+///   [`gemm_with_scratch`], rounded up to 2 MiB when placed. Up to rounding, that need is at most
+///   one L3 for each of the two operands, where the L3 is what the cache probe reports: on Linux the
+///   total of the host. With the serial `mc` or `nc` override ([`GemmOverrides`]) it has no such
+///   bound and can grow with the product.
 ///
 /// At small depth (a depth block of at most 64) with at least two output column strips per
 /// member, each claim takes a whole column strip rather than one row-adjacent tile (#13);
@@ -3654,10 +3662,12 @@ unsafe fn gemm_impl(
 #[repr(align(4096))]
 struct Page([u8; 4096]);
 
-/// The calling thread's packing buffer (`MEM`). It is grown by reallocating (the packing contents
-/// are rewritten by every product) and freed on thread exit. By default it has the historical
-/// page alignment and exact page size; when NUMA placement is active it is a 2 MiB aligned mapping,
-/// so the 2 MiB stripes line up with transparent huge pages.
+/// The calling thread's packing buffer (`MEM`), one per thread. It is grown by reallocating (the
+/// packing contents are rewritten by every product), never shrinks, and is freed on thread exit. So
+/// a thread keeps it after a small product too, at the size that its most demanding product needed
+/// (see [`gemm_with`] for the bound). By default it has the historical page alignment and
+/// exact page size; when NUMA placement is active it is a 2 MiB aligned mapping, so the 2 MiB
+/// stripes line up with transparent huge pages.
 struct AlignedMem {
 	ptr: *mut u8,
 	bytes: usize,
@@ -3681,11 +3691,8 @@ impl AlignedMem {
 		}
 	}
 
+	/// At least `pages` pages, placed or not: a buffer that is large enough stays as it is.
 	fn ensure_pages(&mut self, pages: usize) {
-		#[cfg(target_os = "linux")]
-		if self.mapping.is_some() {
-			*self = Self::new();
-		}
 		let need = pages * core::mem::size_of::<Page>();
 		if need > self.bytes {
 			let layout = core::alloc::Layout::from_size_align(need, NUMA_PAGE_BYTES).expect("packing buffer layout");
@@ -6884,17 +6891,22 @@ mod tests_numa_placement {
 		assert!(mem.capacity() >= 3);
 	}
 
+	/// A thread that alternates between products with and without a fork maps one buffer, and one
+	/// more when a product without a fork outgrows it. A new mapping starts with zeros.
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	#[test]
-	fn numa_packing_mapping_is_aligned_and_discarded_for_plain_calls() {
-		let mut mem = AlignedMem::new();
-		mem.map_numa_aligned(3);
-		assert_eq!(mem.ptr as usize % NUMA_STRIPE_BYTES, 0);
-		assert_eq!(mem.bytes, NUMA_STRIPE_BYTES);
-		place_packing_for_fork(&mut mem, 1, None, 1);
-		assert!(mem.mapping.is_none());
-		assert_eq!(mem.capacity(), 1);
-		mem.map_numa_aligned(1); // Exercise mapping cleanup through Drop as well.
+	fn products_without_a_fork_keep_the_placed_buffer() {
+		let (all, stripe) = (Pinned::on_all_cpus(), NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES);
+		let (mut mem, mut mappings) = (AlignedMem::new(), 0);
+		for plain in [1, 0, stripe, 1, stripe + 1, 1, stripe + 1, 1] {
+			linux_numa_place(&mut mem, 3, &all);
+			assert_eq!(mem.ptr as usize % NUMA_STRIPE_BYTES, 0);
+			mappings += usize::from(first_byte(&mem) == 0);
+			touch(&mem);
+			place_packing_for_fork(&mut mem, plain, None, 1);
+			assert!(mem.capacity() >= plain);
+		}
+		assert_eq!((mappings, mem.capacity()), (2, 2 * stripe));
 	}
 }
 
