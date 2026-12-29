@@ -2869,10 +2869,13 @@ pub unsafe fn gemm_with_scratch(
 ///   first call disables placement for same-binary A/B measurements (see [`init`]).
 /// * A thread keeps its one buffer until it exits, also after a small plain product. The size is the
 ///   largest packing need among its products through [`gemm`], [`gemm_with`] and
-///   [`gemm_with_scratch`], rounded up to 2 MiB when placed. Up to rounding, that need is at most
-///   one L3 for each of the two operands, where the L3 is what the cache probe reports: on Linux the
-///   total of the host. With the serial `mc` or `nc` override ([`GemmOverrides`]) it has no such
-///   bound and can grow with the product.
+///   [`gemm_with_scratch`], rounded up to whole pages, or to 2 MiB when placed. A placed buffer
+///   also reserves up to 2 MiB - 4 KiB of address space for its alignment, which is never touched.
+/// * Up to rounding, the packing need is at most one L3 for each of the two operands. That L3 is the
+///   estimate that also sets the blocking, not a guaranteed size of the hardware: on Linux it is
+///   the total over the host, computed from the caches of one CPU per package, with a default where
+///   they cannot be read and a lower limit. With the serial `mc` or `nc` override
+///   ([`GemmOverrides`]) the need has no such bound and can grow with the product.
 ///
 /// At small depth (a depth block of at most 64) with at least two output column strips per
 /// member, each claim takes a whole column strip rather than one row-adjacent tile (#13);
@@ -6900,6 +6903,7 @@ mod tests_numa_placement {
 		let (mut mem, mut mappings) = (AlignedMem::new(), 0);
 		for plain in [1, 0, stripe, 1, stripe + 1, 1, stripe + 1, 1] {
 			linux_numa_place(&mut mem, 3, &all);
+			assert!(mem.mapping.is_some(), "the nodes of the CPUs are unknown: getcpu is refused");
 			assert_eq!(mem.ptr as usize % NUMA_STRIPE_BYTES, 0);
 			mappings += usize::from(first_byte(&mem) == 0);
 			touch(&mem);

@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- #68: a product without a fork no longer discards the placed packing buffer of its thread: it packs into it if it is large enough. A thread that alternates between products with and without a fork mapped, bound and touched a new buffer for every fork before. The thread keeps the buffer after a small product too, at the size of its largest packing need: at most one host L3 for each operand, unless `mc` or `nc` is overridden.
+- #68: a product without a fork no longer discards the placed packing buffer of its thread: it packs into it if it is large enough. A thread that alternates between products with and without a fork mapped, bound and touched a new buffer for every fork before. The thread keeps the buffer after a small product too, with the capacity of its largest packing need, rounded up to 2 MiB when placed. Up to that rounding, the need is at most the estimated total L3 of the host for each operand, unless `mc` or `nc` is overridden. A placed buffer also reserves up to 2 MiB - 4 KiB of address space for its alignment.
 
 ## 0.1.35 (2026-12-29)
 
